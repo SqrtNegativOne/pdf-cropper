@@ -15,9 +15,29 @@ from helpers import collect_pdfs, render_page
 
 class PDFCropper:
     CANVAS_BG         = "#1e1e1e"
-    RECT_COLOR        = "#00cc00"   # green -- committed (finished) box
     RECT_COLOR_ACTIVE = "#ff3333"   # red   -- box currently being drawn
-    RECT_DASH         = (3, 3)
+    RECT_DASH            = (3, 3)
+    _CROSSHAIR_DASH      = (4, 4)
+    _CROSSHAIR_STAGGER   = 4        # black line is this many pixels behind the white one
+    _ANIM_INTERVAL_MS    = 80       # animation tick: ~12 fps, very light on CPU
+
+    # Distinct hues for committed rectangles — vivid on a dark background,
+    # avoiding the red (#ff3333) used for the active drag rectangle.
+    _RECT_PALETTE = [
+        "#00cc44",  # green
+        "#00cccc",  # cyan
+        "#cc8800",  # amber
+        "#aa44ff",  # violet
+        "#cccc00",  # yellow
+        "#0099ff",  # sky blue
+        "#ff44aa",  # pink
+        "#00ffaa",  # mint
+    ]
+
+    @staticmethod
+    def _rect_color(index):
+        """Return a distinct hue for the i-th committed rectangle, cycling if needed."""
+        return PDFCropper._RECT_PALETTE[index % len(PDFCropper._RECT_PALETTE)]
 
     def __init__(self, root, input_folder, output_folder):
         self.root          = root
@@ -30,6 +50,12 @@ class PDFCropper:
             messagebox.showerror("No PDFs", f"No PDF files found\nin:{input_folder}")
             root.destroy()
             return
+
+        # Pre-compute page counts for all PDFs so the status bar can show pages remaining.
+        self._pdf_page_counts = []
+        for path in self.pdfs:
+            with fitz.open(path) as d:
+                self._pdf_page_counts.append(len(d))
 
         self.pdf_index  = 0
         self.page_index = 0
@@ -48,8 +74,12 @@ class PDFCropper:
         self.scale         = 1.0
         self.x_off         = 0
         self.y_off         = 0
-        self.canvas_ids    = []
-        self.crosshair_ids = []
+        self.canvas_ids        = []
+        self.crosshair_ids     = []
+        self._crosshair_stagger = []  # parallel to crosshair_ids: per-line dash stagger
+
+        self._anim_offset = 0
+        self._anim_id     = None   # holds the pending after() id so we can cancel it
 
         self._build_ui()
         self._open_pdf(0)
@@ -101,6 +131,8 @@ class PDFCropper:
 
         self.root.bind("<Configure>", self._on_resize)
 
+        self._tick()  # start the always-running animation loop
+
     def _open_pdf(self, pdf_index):
         if self.doc is not None:
             self.doc.close()
@@ -149,10 +181,12 @@ class PDFCropper:
         self.canvas.configure(scrollregion=(0, 0, img_w, img_h))
         self.canvas.yview_moveto(0)
 
-        for rx0, ry0, rx1, ry1 in self.rects:
+        for i, (rx0, ry0, rx1, ry1) in enumerate(self.rects):
+            color = self._rect_color(i)
             cid = self.canvas.create_rectangle(
                 rx0, ry0, rx1, ry1,
-                outline=self.RECT_COLOR, width=2, dash=self.RECT_DASH
+                outline=color, width=2, dash=self.RECT_DASH,
+                fill=color, stipple="gray25"
             )
             self.canvas_ids.append(cid)
 
@@ -164,10 +198,17 @@ class PDFCropper:
             return
         pdf_name    = os.path.basename(self.pdfs[self.pdf_index])
         total_pages = len(self.doc)
+
+        pages_remaining = (
+            (total_pages - self.page_index - 1)
+            + sum(self._pdf_page_counts[i] for i in range(self.pdf_index + 1, len(self.pdfs)))
+        )
+
         self.status_var.set(
             f"PDF: {pdf_name} | Page: {self.page_index+1}/{total_pages}"
-            f" | Rotation: {self.rotation}° | Rectangles: {len(self.rects)}"
-            f" | Crops: {self.crop_counter} | [D]next [A]back [R]rotate [Q]quit"
+            f" | Rotation: {self.rotation}° | Crops in this page: {len(self.rects)}"
+            f" | Crops: {self.crop_counter} | Pages left: {pages_remaining}"
+            f" | [D]next [A]back [R]rotate [Q]quit"
         )
 
     def _on_d(self, _=None):
@@ -233,7 +274,11 @@ class PDFCropper:
         self.rects.append((rx0, ry0, rx1, ry1))
         self.canvas_ids.append(self.drag_rect_id)
         self.canvas.coords(self.drag_rect_id, rx0, ry0, rx1, ry1)
-        self.canvas.itemconfig(self.drag_rect_id, outline=self.RECT_COLOR, width=2)
+        color = self._rect_color(len(self.rects) - 1)
+        self.canvas.itemconfig(
+            self.drag_rect_id,
+            outline=color, width=2, fill=color, stipple="gray25"
+        )
         self.drag_rect_id = None
         self.drag_start   = None
         self._update_status()
@@ -247,21 +292,37 @@ class PDFCropper:
     def _update_crosshairs(self, cx, cy):
         for cid in self.crosshair_ids:
             self.canvas.delete(cid)
-        self.crosshair_ids = []
-        for color, offset in (("white", 0), ("black", 4)):
-            self.crosshair_ids.append(self.canvas.create_line(
-                -99999, cy, 99999, cy,
-                fill=color, width=1, dash=(4, 4), dashoffset=offset
-            ))
-            self.crosshair_ids.append(self.canvas.create_line(
-                cx, -99999, cx, 99999,
-                fill=color, width=1, dash=(4, 4), dashoffset=offset
-            ))
+        self.crosshair_ids      = []
+        self._crosshair_stagger = []
+        period = sum(self._CROSSHAIR_DASH)
+        for stagger, color in ((0, "white"), (self._CROSSHAIR_STAGGER, "black")):
+            off = (self._anim_offset + stagger) % period
+            for coords in [(-99999, cy, 99999, cy), (cx, -99999, cx, 99999)]:
+                cid = self.canvas.create_line(
+                    *coords, fill=color, width=1,
+                    dash=self._CROSSHAIR_DASH, dashoffset=off
+                )
+                self.crosshair_ids.append(cid)
+                self._crosshair_stagger.append(stagger)
 
     def _on_mouse_leave(self, _=None):
         for cid in self.crosshair_ids:
             self.canvas.delete(cid)
         self.crosshair_ids = []
+
+    def _tick(self):
+        """Single always-running animation loop. Updates rects and crosshairs each frame."""
+        self._anim_offset += 1
+
+        rect_period = sum(self.RECT_DASH)
+        for cid in self.canvas_ids:
+            self.canvas.itemconfig(cid, dashoffset=self._anim_offset % rect_period)
+
+        ch_period = sum(self._CROSSHAIR_DASH)
+        for cid, stagger in zip(self.crosshair_ids, self._crosshair_stagger):
+            self.canvas.itemconfig(cid, dashoffset=(self._anim_offset + stagger) % ch_period)
+
+        self._anim_id = self.root.after(self._ANIM_INTERVAL_MS, self._tick)
 
     def _save_crops(self):
         if not self.rects:
