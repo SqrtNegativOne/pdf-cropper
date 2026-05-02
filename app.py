@@ -35,11 +35,10 @@ class PDFCropper:
     ]
 
     @staticmethod
-    def _rect_color(index):
-        """Return a distinct hue for the i-th committed rectangle, cycling if needed."""
+    def _rect_color(index: int) -> str:
         return PDFCropper._RECT_PALETTE[index % len(PDFCropper._RECT_PALETTE)]
 
-    def __init__(self, root, input_folder, output_folder):
+    def __init__(self, root: tk.Tk, input_folder: str, output_folder: str) -> None:
         self.root          = root
         self.input_folder  = input_folder
         self.output_folder = output_folder
@@ -51,41 +50,44 @@ class PDFCropper:
             root.destroy()
             return
 
-        # Pre-compute page counts for all PDFs so the status bar can show pages remaining.
-        self._pdf_page_counts = []
+        self._pdf_page_counts: list[int] = []
         for path in self.pdfs:
             with fitz.open(path) as d:
                 self._pdf_page_counts.append(len(d))
 
         self.pdf_index  = 0
         self.page_index = 0
-        self.rotation   = 0
-        self.doc        = None
+        self.rotation   = 0.0   # degrees; arbitrary float, supports 0.5° increments
+        self.doc: fitz.Document | None = None
 
-        self.saved_state = {}
-        self.rects        = []
-        self.drag_start   = None
-        self.drag_rect_id = None
+        self.saved_state: dict = {}
+        # Rects stored as PDF-space quads: list of 4 (x, y) tuples in page coordinates.
+        # This makes them rotation-invariant — they reproject correctly after any rotation.
+        self.rects:        list[tuple] = []
+        self.drag_start:   tuple | None = None
+        self.drag_rect_id: int | None = None
+
+        # Current render state — set by _render_and_draw before any mouse handler runs.
+        self._current_mat = fitz.Matrix()   # PDF coords → canvas pixel coords
+        self._current_img = None            # PIL Image of the rendered page
 
         self.crop_counter = 0
         self.csv_path     = os.path.join(output_folder, "crops.csv")
         self._init_csv()
 
-        self.scale         = 1.0
-        self.x_off         = 0
-        self.y_off         = 0
-        self.canvas_ids        = []
-        self.crosshair_ids     = []
-        self._crosshair_stagger = []  # parallel to crosshair_ids: per-line dash stagger
+        self.scale             = 1.0
+        self.canvas_ids:        list[int] = []
+        self.crosshair_ids:     list[int] = []
+        self._crosshair_stagger: list[int] = []
 
         self._anim_offset = 0
-        self._anim_id     = None   # holds the pending after() id so we can cancel it
+        self._anim_id: str | None = None
 
         self._build_ui()
         self._open_pdf(0)
         self._load_page()
 
-    def _build_ui(self):
+    def _build_ui(self) -> None:
         self.root.title("PDF Cropper")
         self.root.configure(bg=self.CANVAS_BG)
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
@@ -120,8 +122,10 @@ class PDFCropper:
         for k in ("a", "A"): self.root.bind(f"<KeyPress-{k}>", self._on_a)
         for k in ("r", "R"): self.root.bind(f"<KeyPress-{k}>", self._on_r)
         for k in ("q", "Q"): self.root.bind(f"<KeyPress-{k}>", self._on_q)
-        self.root.bind("<BackSpace>", self._on_backspace)
-        self.root.bind("<Escape>",    self._on_escape)
+        self.root.bind("<BackSpace>",              self._on_backspace)
+        self.root.bind("<Escape>",                 self._on_escape)
+        self.root.bind("<KeyPress-bracketleft>",   self._on_rotate_ccw)   # [ → −0.5°
+        self.root.bind("<KeyPress-bracketright>",  self._on_rotate_cw)    # ] → +0.5°
 
         self.canvas.bind("<ButtonPress-1>",  self._on_mouse_press)
         self.canvas.bind("<B1-Motion>",       self._on_mouse_drag)
@@ -133,44 +137,76 @@ class PDFCropper:
 
         self._tick()  # start the always-running animation loop
 
-    def _open_pdf(self, pdf_index):
+    # ------------------------------------------------------------------
+    # PDF / page navigation
+    # ------------------------------------------------------------------
+
+    def _open_pdf(self, pdf_index: int) -> None:
         if self.doc is not None:
             self.doc.close()
         self.doc        = fitz.open(self.pdfs[pdf_index])
         self.pdf_index  = pdf_index
         self.page_index = 0
 
-    def _save_page_state(self):
+    def _save_page_state(self) -> None:
         key = (self.pdf_index, self.page_index)
         self.saved_state[key] = {
             "rects":    list(self.rects),
             "rotation": self.rotation,
         }
 
-    def _load_page(self):
+    def _load_page(self) -> None:
         key   = (self.pdf_index, self.page_index)
         state = self.saved_state.get(key, {})
         self.rects        = list(state.get("rects", []))
-        self.rotation     = state.get("rotation", 0)
+        self.rotation     = float(state.get("rotation", 0.0))
         self.drag_start   = None
         self.drag_rect_id = None
         self._render_and_draw()
 
-    def _canvas_size(self):
+    def _canvas_size(self) -> tuple[int, int]:
         self.root.update_idletasks()
         return max(self.canvas.winfo_width(), 100), max(self.canvas.winfo_height(), 100)
 
-    def _render_and_draw(self):
+    # ------------------------------------------------------------------
+    # Coordinate helpers — require self._current_mat to be set first
+    # ------------------------------------------------------------------
+
+    def _pdf_to_canvas(self, px: float, py: float) -> tuple[float, float]:
+        cp = fitz.Point(px, py) * self._current_mat
+        return cp.x, cp.y
+
+    def _canvas_to_pdf(self, cx: float, cy: float) -> tuple[float, float]:
+        pp = fitz.Point(cx, cy) * ~self._current_mat
+        return pp.x, pp.y
+
+    def _draw_quad(self, quad: tuple, color: str) -> int:
+        """Project a PDF-space quad onto the canvas and draw it as a polygon."""
+        flat: list[float] = []
+        for px, py in quad:
+            cx, cy = self._pdf_to_canvas(px, py)
+            flat.extend([cx, cy])
+        return self.canvas.create_polygon(
+            flat,
+            outline=color, width=2, dash=self.RECT_DASH,
+            fill=color, stipple="gray25",
+        )
+
+    # ------------------------------------------------------------------
+    # Rendering
+    # ------------------------------------------------------------------
+
+    def _render_and_draw(self) -> None:
         cw, ch = self._canvas_size()
         if not self.doc:
             raise RuntimeError("No PDF document loaded")
         page = self.doc[self.page_index]
-        img, scale, x_off, y_off = render_page(page, self.rotation, cw, ch)
+        img, scale, mat = render_page(page, self.rotation, cw, ch)
 
-        self.scale = scale
-        self.x_off = x_off
-        self.y_off = y_off
-        self._tk_img = ImageTk.PhotoImage(img)
+        self.scale        = scale
+        self._current_mat = mat
+        self._current_img = img
+        self._tk_img      = ImageTk.PhotoImage(img)
 
         self.canvas.delete("all")
         self.canvas_ids    = []
@@ -181,68 +217,76 @@ class PDFCropper:
         self.canvas.configure(scrollregion=(0, 0, img_w, img_h))
         self.canvas.yview_moveto(0)
 
-        for i, (rx0, ry0, rx1, ry1) in enumerate(self.rects):
+        for i, quad in enumerate(self.rects):
             color = self._rect_color(i)
-            cid = self.canvas.create_rectangle(
-                rx0, ry0, rx1, ry1,
-                outline=color, width=2, dash=self.RECT_DASH,
-                fill=color, stipple="gray25"
-            )
+            cid   = self._draw_quad(quad, color)
             self.canvas_ids.append(cid)
 
         self._update_status()
 
-    def _update_status(self):
+    def _update_status(self) -> None:
         if not self.doc:
             self.status_var.set("No PDF loaded")
             return
         pdf_name    = os.path.basename(self.pdfs[self.pdf_index])
         total_pages = len(self.doc)
-
         pages_remaining = (
             (total_pages - self.page_index - 1)
             + sum(self._pdf_page_counts[i] for i in range(self.pdf_index + 1, len(self.pdfs)))
         )
-
         self.status_var.set(
             f"PDF: {pdf_name} | Page: {self.page_index+1}/{total_pages}"
-            f" | Rotation: {self.rotation}° | Crops in this page: {len(self.rects)}"
-            f" | Crops: {self.crop_counter} | Pages left: {pages_remaining}"
-            f" | [D]next [A]back [R]rotate [Q]quit"
+            f" | Rotation: {self.rotation:.1f}° | Crops this page: {len(self.rects)}"
+            f" | Total crops: {self.crop_counter} | Pages left: {pages_remaining}"
+            f" | [D]next [A]back [R]rot90 [[]rot-0.5 []]rot+0.5 [Q]quit"
         )
 
-    def _on_d(self, _=None):
+    # ------------------------------------------------------------------
+    # Key handlers
+    # ------------------------------------------------------------------
+
+    def _on_d(self, _=None) -> None:
         self._save_crops()
         self._save_page_state()
         self._advance()
 
-    def _on_a(self, _=None):
+    def _on_a(self, _=None) -> None:
         self._save_page_state()
         self._go_back()
 
-    def _on_r(self, _=None):
-        self.rects      = []
-        self.canvas_ids = []
-        self.rotation   = (self.rotation + 90) % 360
+    def _on_r(self, _=None) -> None:
+        self.rotation = (self.rotation + 90) % 360
         self._render_and_draw()
 
-    def _on_q(self, _=None):
+    def _on_rotate_ccw(self, _=None) -> None:
+        self.rotation = (self.rotation - 0.5) % 360
+        self._render_and_draw()
+
+    def _on_rotate_cw(self, _=None) -> None:
+        self.rotation = (self.rotation + 0.5) % 360
+        self._render_and_draw()
+
+    def _on_q(self, _=None) -> None:
         self.root.destroy()
 
-    def _on_backspace(self, _=None):
+    def _on_backspace(self, _=None) -> None:
         if self.rects:
             self.rects.pop()
             if self.canvas_ids:
                 self.canvas.delete(self.canvas_ids.pop())
             self._update_status()
 
-    def _on_escape(self, _=None):
+    def _on_escape(self, _=None) -> None:
         if self.drag_rect_id is not None:
             self.canvas.delete(self.drag_rect_id)
             self.drag_rect_id = None
         self.drag_start = None
 
-    def _on_mouse_press(self, event):
+    # ------------------------------------------------------------------
+    # Mouse handlers
+    # ------------------------------------------------------------------
+
+    def _on_mouse_press(self, event: tk.Event) -> None:
         x = self.canvas.canvasx(event.x)
         y = self.canvas.canvasy(event.y)
         self.drag_start   = (x, y)
@@ -251,7 +295,7 @@ class PDFCropper:
             outline=self.RECT_COLOR_ACTIVE, width=2, dash=self.RECT_DASH
         )
 
-    def _on_mouse_drag(self, event):
+    def _on_mouse_drag(self, event: tk.Event) -> None:
         cx = self.canvas.canvasx(event.x)
         cy = self.canvas.canvasy(event.y)
         if self.drag_rect_id is not None and self.drag_start is not None:
@@ -259,7 +303,7 @@ class PDFCropper:
             self.canvas.coords(self.drag_rect_id, x0, y0, cx, cy)
         self._update_crosshairs(cx, cy)
 
-    def _on_mouse_release(self, event):
+    def _on_mouse_release(self, event: tk.Event) -> None:
         if self.drag_start is None or self.drag_rect_id is None:
             return
         x0, y0 = self.drag_start
@@ -271,25 +315,34 @@ class PDFCropper:
             return
         rx0, rx1 = (x0, x1) if x0 < x1 else (x1, x0)
         ry0, ry1 = (y0, y1) if y0 < y1 else (y1, y0)
-        self.rects.append((rx0, ry0, rx1, ry1))
-        self.canvas_ids.append(self.drag_rect_id)
-        self.canvas.coords(self.drag_rect_id, rx0, ry0, rx1, ry1)
-        color = self._rect_color(len(self.rects) - 1)
-        self.canvas.itemconfig(
-            self.drag_rect_id,
-            outline=color, width=2, fill=color, stipple="gray25"
+
+        # Convert the four canvas corners to PDF space.
+        # Stored as a quad so the shape reprojects correctly at any future rotation.
+        quad = (
+            self._canvas_to_pdf(rx0, ry0),
+            self._canvas_to_pdf(rx1, ry0),
+            self._canvas_to_pdf(rx1, ry1),
+            self._canvas_to_pdf(rx0, ry1),
         )
+        self.rects.append(quad)
+
+        # Replace the red drag rectangle with a colour-coded polygon.
+        self.canvas.delete(self.drag_rect_id)
+        color = self._rect_color(len(self.rects) - 1)
+        cid   = self._draw_quad(quad, color)
+        self.canvas_ids.append(cid)
+
         self.drag_rect_id = None
         self.drag_start   = None
         self._update_status()
 
-    def _on_mouse_motion(self, event):
+    def _on_mouse_motion(self, event: tk.Event) -> None:
         self._update_crosshairs(
             self.canvas.canvasx(event.x),
             self.canvas.canvasy(event.y)
         )
 
-    def _update_crosshairs(self, cx, cy):
+    def _update_crosshairs(self, cx: float, cy: float) -> None:
         for cid in self.crosshair_ids:
             self.canvas.delete(cid)
         self.crosshair_ids      = []
@@ -305,13 +358,17 @@ class PDFCropper:
                 self.crosshair_ids.append(cid)
                 self._crosshair_stagger.append(stagger)
 
-    def _on_mouse_leave(self, _=None):
+    def _on_mouse_leave(self, _=None) -> None:
         for cid in self.crosshair_ids:
             self.canvas.delete(cid)
         self.crosshair_ids = []
 
-    def _tick(self):
-        """Single always-running animation loop. Updates rects and crosshairs each frame."""
+    # ------------------------------------------------------------------
+    # Animation
+    # ------------------------------------------------------------------
+
+    def _tick(self) -> None:
+        """Always-running animation loop. Drives marching-ants on rects and crosshairs."""
         self._anim_offset += 1
 
         rect_period = sum(self.RECT_DASH)
@@ -324,33 +381,41 @@ class PDFCropper:
 
         self._anim_id = self.root.after(self._ANIM_INTERVAL_MS, self._tick)
 
-    def _save_crops(self):
+    # ------------------------------------------------------------------
+    # Crop saving
+    # ------------------------------------------------------------------
+
+    def _save_crops(self) -> None:
         if not self.rects:
             return
-        page     = self.doc[self.page_index]
-        pdf_name = os.path.basename(self.pdfs[self.pdf_index])
-        cw, ch   = self._canvas_size()
-        img, _s, x_off, y_off = render_page(page, self.rotation, cw, ch)
-        pdf_stem = os.path.splitext(pdf_name)[0]
+        pdf_name     = os.path.basename(self.pdfs[self.pdf_index])
+        pdf_stem     = os.path.splitext(pdf_name)[0]
+        img          = self._current_img
+        img_w, img_h = img.size
+
         with open(self.csv_path, "a", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
-            for cx0, cy0, cx1, cy1 in self.rects:
+            for quad in self.rects:
+                # Project the PDF-space quad back to canvas pixels using current matrix.
+                canvas_pts = [self._pdf_to_canvas(px, py) for px, py in quad]
+                xs = [p[0] for p in canvas_pts]
+                ys = [p[1] for p in canvas_pts]
+                ix0 = max(0,     int(min(xs)))
+                iy0 = max(0,     int(min(ys)))
+                ix1 = min(img_w, int(max(xs)))
+                iy1 = min(img_h, int(max(ys)))
+
                 self.crop_counter += 1
                 out_name = f"{pdf_stem}_{self.crop_counter:04d}.png"
                 out_path = os.path.join(self.output_folder, out_name)
-                img_w, img_h = img.size
-                ix0 = max(0, cx0 - x_off)
-                iy0 = max(0, cy0 - y_off)
-                ix1 = min(img_w, cx1 - x_off)
-                iy1 = min(img_h, cy1 - y_off)
                 if ix1 > ix0 and iy1 > iy0:
                     img.crop((ix0, iy0, ix1, iy1)).save(out_path, "PNG")
                 writer.writerow([
                     self.crop_counter, pdf_name, self.page_index + 1,
-                    int(ix0), int(iy0), int(ix1), int(iy1)
+                    ix0, iy0, ix1, iy1
                 ])
 
-    def _init_csv(self):
+    def _init_csv(self) -> None:
         if not os.path.exists(self.csv_path):
             with open(self.csv_path, "w", newline="", encoding="utf-8") as f:
                 csv.writer(f).writerow([
@@ -358,7 +423,11 @@ class PDFCropper:
                     "x0", "y0", "x1", "y1"
                 ])
 
-    def _advance(self):
+    # ------------------------------------------------------------------
+    # Navigation helpers
+    # ------------------------------------------------------------------
+
+    def _advance(self) -> None:
         total_pages = len(self.doc)
         if self.page_index + 1 < total_pages:
             self.page_index += 1
@@ -373,7 +442,7 @@ class PDFCropper:
             )
             self.root.destroy()
 
-    def _go_back(self):
+    def _go_back(self) -> None:
         if self.page_index > 0:
             self.page_index -= 1
             self._load_page()
@@ -382,6 +451,6 @@ class PDFCropper:
             self.page_index = len(self.doc) - 1
             self._load_page()
 
-    def _on_resize(self, event):
+    def _on_resize(self, event: tk.Event) -> None:
         if event.widget is self.root:
             self._render_and_draw()
